@@ -81,7 +81,9 @@ public sealed class CorrespondentStore(string path, ILogger logger)
                 try
                 {
                     var msg = await req.ExecuteAsync(ct);
-                    foreach (var h in msg.Payload?.Headers ?? [])
+                    // A sent message with no To/Cc/Bcc (a note-to-self, a draft sent to nobody) comes
+                    // back as an empty body under this field filter, which the client turns into null.
+                    foreach (var h in msg?.Payload?.Headers ?? [])
                         foreach (var a in Mail.Addresses.ParseList(h.Value ?? ""))
                             _data.Addresses.Add(Mail.Addresses.Normalize(a));
                 }
