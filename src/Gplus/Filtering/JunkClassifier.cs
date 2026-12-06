@@ -74,6 +74,15 @@ public sealed partial class JunkClassifier(RuleSet rules)
         var body = TextTools.Normalize(m.Body);
         var headline = name.Length > 0 ? subject + " | " + name : subject;
 
+        var s = Rules.Signals;
+        var transactional = FirstMatch(Rules.Transactional.Regexes, subject);
+
+        // Taught via Gplus-Train, almost always from a promotion: strong, but it doesn't apply to the
+        // same company's receipts, codes and account notices.
+        bool learnedBlock = MatchesAny(Rules.LearnedBlockSenders, from, domain);
+        if (learnedBlock && transactional is null) Add(s.LearnedBlock, "learned block (Gplus-Train)");
+        else if (learnedBlock) reasons.Add("(learned block not counted: it looks transactional)");
+
         // ---- categories -------------------------------------------------------------------
         string bestCategory = "";
         int bestCategoryScore = 0;
@@ -106,7 +115,6 @@ public sealed partial class JunkClassifier(RuleSet rules)
         }
 
         // ---- structural signals -----------------------------------------------------------
-        var s = Rules.Signals;
         bool bulk = m.Header("List-Unsubscribe").Length > 0;
         if (bulk) Add(s.ListUnsubscribe, "List-Unsubscribe");
         if (m.Header("Precedence").Trim().ToLowerInvariant() is "bulk" or "list" or "junk")
@@ -142,25 +150,37 @@ public sealed partial class JunkClassifier(RuleSet rules)
         if (m.LinkCount >= 15) Add(s.ManyLinks, $"{m.LinkCount} links");
         if (m.LinkCount > 0 && body.Length < 120) Add(s.ImageOnly, "image-only body");
 
+        // ---- things people need -----------------------------------------------------------
+        if (transactional is not null)
+            Add(Rules.Transactional.Weight, $"transactional \"{Clip(transactional)}\"");
+
         // ---- learned words and phrases -----------------------------------------------------
+        // The word filter only ever tips the balance: its "junk" points need the rules to already
+        // see real signs of junk, and never apply to receipt-type mail. Its "good" points always apply.
         int wordPoints = 0;
         if (ctx.Words?.Score(m) is { } ws)
         {
-            wordPoints = ws.Probability >= 0.99 ? s.WordsSpam
+            int points = ws.Probability >= 0.99 ? s.WordsSpam
                 : ws.Probability >= 0.90 ? s.WordsLikelySpam
                 : ws.Probability <= 0.10 ? s.WordsHam
                 : 0;
-            var clues = wordPoints > 0 ? ws.SpamClues : ws.HamClues;
-            Add(wordPoints, $"words {ws.Probability * 100:0}% junk" +
-                            (clues.Count > 0 ? ": " + string.Join(", ", clues.Select(c => $"\"{Clip(c)}\"")) : ""));
+            var clues = points > 0 ? ws.SpamClues : ws.HamClues;
+            var label = $"words {ws.Probability * 100:0}% junk" +
+                        (clues.Count > 0 ? ": " + string.Join(", ", clues.Select(c => $"\"{Clip(c)}\"")) : "");
+            if (points > 0 && transactional is not null)
+                reasons.Add($"(not counted: {label}, but it looks transactional)");
+            else if (points > 0 && score < Rules.WordsNeedRuleScore)
+                reasons.Add($"(not counted: {label}, but no other sign of junk)");
+            else
+            {
+                wordPoints = points;
+                Add(points, label);
+            }
         }
-
-        // ---- things people need -----------------------------------------------------------
-        if (FirstMatch(Rules.Transactional.Regexes, subject) is { } tm)
-            Add(Rules.Transactional.Weight, $"transactional \"{Clip(tm)}\"");
 
         bool junk = score >= Rules.Threshold;
         var category = bestCategory.Length > 0 ? bestCategory
+            : learnedBlock ? "Blocked"
             : wordPoints > 0 && score - wordPoints < Rules.Threshold ? "Words"
             : bulk ? "Bulk mail" : "Other";
         return new Verdict(junk, score, category, junk ? "score" : "below threshold", reasons, wordPoints);

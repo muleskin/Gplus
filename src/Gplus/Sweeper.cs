@@ -13,8 +13,12 @@ public sealed record SweepOptions(bool Apply, bool UseSeen, int? Max = null, str
 public sealed record SweepResult(int Listed, int Examined, int Junk, int Removed, int Trained = 0, int Restored = 0,
     int WordsLearned = 0, int WordsSpam = 0, int WordsHam = 0, bool WordsActive = false);
 
-/// <summary>One pass over the inbox: list candidates → fetch → classify → act → log.</summary>
-public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweeper> logger) : IDisposable
+/// <summary>
+/// One pass over one account's inbox: list candidates → fetch → classify → act → log. The service
+/// keeps one Sweeper per <see cref="GmailAccount"/>; they share the word filter and decision log.
+/// </summary>
+public sealed class Sweeper(GmailAccount account, WordFilter words, DecisionLog decisions,
+    IOptionsMonitor<GplusOptions> options, ILogger<Sweeper> logger) : IDisposable
 {
     private GmailService? _gmail;
     private string _me = "";
@@ -24,15 +28,18 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
     private List<string> _handAllow = [];
     private readonly Dictionary<string, string> _labelIds = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly SeenStore _seen = new(AppPaths.Seen);
-    private readonly CorrespondentStore _correspondents = new(AppPaths.Correspondents, logger);
-    private readonly DecisionLog _decisions = new(AppPaths.LogDir, options.CurrentValue.LogRetentionDays);
-    private readonly WordFilter _words = WordFilter.Load(AppPaths.Words);
+    private readonly SeenStore _seen = new(account.Seen);
+    private readonly CorrespondentStore _correspondents = new(account.Correspondents, logger);
+    private readonly DecisionLog _decisions = decisions;
+    private readonly WordFilter _words = words;
 
     /// <summary>Raised for every judged message (the console "scan" command prints these).</summary>
     public event Action<MailItem, Verdict, string>? Judged;
 
-    public string Account => _me;
+    /// <summary>The mailbox address once connected, else the account's name.</summary>
+    public string Account => _me.Length > 0 ? _me : account.Name;
+
+    public GmailAccount Mailbox => account;
 
     public async Task<SweepResult> SweepAsync(SweepOptions run, CancellationToken ct)
     {
@@ -45,12 +52,12 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
             try { await _correspondents.RefreshAsync(_gmail!, opt.CorrespondentScanMax, ct); }
             catch (Google.GoogleApiException ex)
             {
-                logger.LogWarning("Correspondent list refresh paused ({Message}); progress kept, it resumes next sweep",
-                    ex.Error?.Message ?? ex.Message);
+                logger.LogWarning("{Account}: correspondent list refresh paused ({Message}); progress kept, it resumes next sweep",
+                    Account, ex.Error?.Message ?? ex.Message);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogWarning(ex, "Could not refresh the correspondent list; using the cached one");
+                logger.LogWarning(ex, "{Account}: could not refresh the correspondent list; using the cached one", Account);
             }
         }
 
@@ -68,10 +75,17 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
             if (trained + restored > 0) _words.Save(AppPaths.Words);
             classifier = LoadRules();
         }
+        if (_words.WasReset && run.Apply)
+        {
+            logger.LogInformation("Word filter: the old word list was unbalanced, so it is starting over (it scores again " +
+                                  "once it has {Spam} junk and {Ham} good examples)", opt.WordFilterMinSpam, opt.WordFilterMinHam);
+            _words.Save(AppPaths.Words);
+            _words.ResetNoted();
+        }
         if (run.Apply && opt.WordFilter)
         {
-            wordsLearned = await HarvestWordsAsync(opt, ct);
-            if (wordsLearned > 0) _words.Save(AppPaths.Words);
+            wordsLearned = await HarvestWordsAsync(opt, correspondents, ct);
+            _words.Save(AppPaths.Words); // also keeps the "skipped" marks, even when nothing new was learned
         }
         if (opt.WordFilter && _words.IsReady(opt.WordFilterMinSpam, opt.WordFilterMinHam))
             ctx = new ClassifyContext { MyAddresses = myAddresses, MyDomains = myDomains, Correspondents = correspondents, Words = _words };
@@ -118,8 +132,8 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
                         wordsOnly = true;
                     }
                     action = "REMOVED:" + opt.Action.ToString().ToUpperInvariant();
-                    logger.LogInformation("Removed [{Category} {Score}] {From} — {Subject}",
-                        verdict.Category, verdict.Score, item.FromAddress, item.Subject);
+                    logger.LogInformation("{Account}: removed [{Category} {Score}] {From} — {Subject}",
+                        Account, verdict.Category, verdict.Score, item.FromAddress, item.Subject);
                 }
                 else
                 {
@@ -129,7 +143,7 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
 
             // In the service, even dry-run verdicts are remembered so the log isn't flooded with repeats.
             if (run.UseSeen) _seen.Add(item.Id);
-            _decisions.Write(item, verdict, action);
+            _decisions.Write(Account, item, verdict, action);
             Judged?.Invoke(item, verdict, action);
         }
 
@@ -139,7 +153,6 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
             _words.SpamCount, _words.HamCount, ctx.Words is not null);
     }
 
-    public void PruneLogs() => _decisions.Prune();
 
     /// <summary>Drops the connection so the next sweep re-reads the token (after a re-authorize).</summary>
     public void Reset()
@@ -152,7 +165,7 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
     private async Task EnsureConnectedAsync(CancellationToken ct)
     {
         if (_gmail is not null) return;
-        _gmail = await GmailConnector.ConnectAsync(ct);
+        _gmail = await GmailConnector.ConnectAsync(account.TokenDir, ct);
         _me = (await _gmail.Users.GetProfile("me").ExecuteAsync(ct)).EmailAddress;
         _myAddresses = [Addresses.Normalize(_me)];
         try
@@ -249,8 +262,8 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
 
             await RemoveAsync(id, opt, ct, alsoRemoveLabel: trainLabel);
             trained++;
-            logger.LogInformation("Trained on {From} — {Subject}: {Action} ({Why})", m.FromAddress, m.Subject, action, why);
-            _decisions.Write(m, new Verdict(true, 0, "Trained", why, [why]), action);
+            logger.LogInformation("{Account}: trained on {From} — {Subject}: {Action} ({Why})", Account, m.FromAddress, m.Subject, action, why);
+            _decisions.Write(Account, m, new Verdict(true, 0, "Trained", why, [why]), action);
         }
 
         foreach (var id in notJunkIds)
@@ -274,8 +287,8 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
 
             var why = (allowed ? "allowed " + m.FromAddress : "already allowed") +
                       (unblocked.Count > 0 ? "; removed learned block " + string.Join(", ", unblocked) : "");
-            logger.LogInformation("Not junk: {From} — {Subject}: {Why}", m.FromAddress, m.Subject, why);
-            _decisions.Write(m, new Verdict(false, 0, "Not junk", why, [why]), "RESTORED");
+            logger.LogInformation("{Account}: not junk: {From} — {Subject}: {Why}", Account, m.FromAddress, m.Subject, why);
+            _decisions.Write(Account, m, new Verdict(false, 0, "Not junk", why, [why]), "RESTORED");
         }
         return (trained, restored);
     }
@@ -283,29 +296,39 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
     /// <summary>
     /// Feeds the word filter examples whose fate is already settled, a few per sweep:
     /// junk = mail Gplus removed a while ago that you didn't rescue, plus Gmail's Spam folder;
-    /// good = mail you've filed under your own labels or starred. The training labels are
-    /// learned separately (in <see cref="TrainAsync"/>) and always win.
+    /// good = mail you've filed under your own labels or starred, plus mail from people you've
+    /// emailed. Each sender contributes at most WordFilterMaxPerSender examples per side, so no
+    /// single sender (say, a folder of thousands of order e-mails) defines either side. The
+    /// training labels are learned separately (in <see cref="TrainAsync"/>), uncapped, and always win.
     /// </summary>
-    private async Task<int> HarvestWordsAsync(GplusOptions opt, CancellationToken ct)
+    private async Task<int> HarvestWordsAsync(GplusOptions opt, IReadOnlySet<string> correspondents, CancellationToken ct)
     {
         var removed = "label:" + opt.RemovedLabel.Replace(' ', '-');
+        var notOurs = $"-in:spam -in:trash -{removed} -label:{opt.TrainLabel.Replace(' ', '-')} " +
+                      $"-label:{opt.NotJunkLabel.Replace(' ', '-')}";
         var spamQuery = $"({removed} -in:inbox older_than:{Math.Max(1, opt.WordFilterConfirmDays)}d) OR in:spam";
-        var hamQuery = "(has:userlabels OR is:starred) -in:sent -in:chats -in:drafts -in:spam -in:trash " +
-                       $"-{removed} -label:{opt.TrainLabel.Replace(' ', '-')} -label:{opt.NotJunkLabel.Replace(' ', '-')}";
+        var filedQuery = "(has:userlabels OR is:starred) -in:sent -in:chats -in:drafts " + notOurs;
+
+        // A fresh random handful of people you've emailed each sweep: real personal mail, many senders.
+        var sample = correspondents.OrderBy(_ => Random.Shared.Next()).Take(30).ToList();
+        string? peopleQuery = sample.Count == 0 ? null
+            : "{" + string.Join(" ", sample.Select(a => "from:" + a)) + "} -in:sent -in:chats -in:drafts " + notOurs;
 
         int budget = Math.Max(0, opt.WordFilterLearnPerSweep);
         bool wantSpam = _words.SpamCount < opt.WordFilterMaxPerSide;
         bool wantHam = _words.HamCount < opt.WordFilterMaxPerSide;
         int spamBudget = wantSpam && wantHam ? budget / 2 : wantSpam ? budget : 0;
         int hamBudget = wantHam ? budget - spamBudget : 0;
+        int peopleBudget = peopleQuery is null ? 0 : hamBudget / 2;
 
-        int learned = 0;
-        if (spamBudget > 0) learned += await HarvestAsync(spamQuery, spam: true, spamBudget, ct);
-        if (hamBudget > 0) learned += await HarvestAsync(hamQuery, spam: false, hamBudget, ct);
+        int cap = opt.WordFilterMaxPerSender, learned = 0;
+        if (spamBudget > 0) learned += await HarvestAsync(spamQuery, spam: true, spamBudget, cap, ct);
+        if (peopleBudget > 0) learned += await HarvestAsync(peopleQuery!, spam: false, peopleBudget, cap, ct);
+        if (hamBudget - peopleBudget > 0) learned += await HarvestAsync(filedQuery, spam: false, hamBudget - peopleBudget, cap, ct);
         return learned;
     }
 
-    private async Task<int> HarvestAsync(string query, bool spam, int budget, CancellationToken ct)
+    private async Task<int> HarvestAsync(string query, bool spam, int budget, int maxPerSender, CancellationToken ct)
     {
         var ids = new List<string>();
         string? page = null;
@@ -321,13 +344,18 @@ public sealed class Sweeper(IOptionsMonitor<GplusOptions> options, ILogger<Sweep
             ids.AddRange((resp.Messages ?? []).Select(m => m.Id)
                 .Where(id => _words.TrainedAs(id) is null && !(spam && _words.IsNoHarvest(id))));
             page = resp.NextPageToken;
-        } while (page is not null && ids.Count < budget && ++pages < 10);
+        } while (page is not null && ids.Count < budget * 3 && ++pages < 10);
 
+        // Fetches are capped too (3× the budget): over-represented senders are marked skipped, so
+        // later sweeps move past them instead of re-reading them.
         int learned = 0;
-        foreach (var id in ids.Take(budget))
+        foreach (var id in ids.Take(budget * 3))
         {
+            if (learned >= budget) break;
             ct.ThrowIfCancellationRequested();
-            if (await GetFullAsync(id, ct) is { } m && _words.Train(m, spam)) learned++;
+            if (await GetFullAsync(id, ct) is not { } m) continue;
+            if (!_words.HasRoomFor(m, spam, maxPerSender)) { _words.MarkSkipped(id); continue; }
+            if (_words.Train(m, spam)) learned++;
         }
         return learned;
     }

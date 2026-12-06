@@ -27,8 +27,8 @@ public static class GmailConnector
         return GoogleClientSecrets.FromStream(s).Secrets;
     }
 
-    /// <summary>Interactive: opens the browser for Google consent and stores the token.</summary>
-    public static async Task<string> AuthorizeInteractiveAsync(string? clientSecretPath, CancellationToken ct)
+    /// <summary>Interactive: opens the browser for Google consent and stores the token in <paramref name="tokenDir"/>.</summary>
+    public static async Task<string> AuthorizeInteractiveAsync(string? clientSecretPath, string tokenDir, CancellationToken ct)
     {
         AppPaths.EnsureDataDir();
         if (clientSecretPath is not null)
@@ -41,7 +41,7 @@ public static class GmailConnector
                 File.Copy(source, AppPaths.ClientSecret, overwrite: true);
         }
 
-        var store = new DpapiDataStore(AppPaths.TokenDir);
+        var store = new DpapiDataStore(tokenDir);
         await store.ClearAsync(); // force a fresh consent so the account can be switched
         var credential = await GoogleWebAuthorizationBroker.AuthorizeAsync(LoadSecrets(), Scopes, UserKey, ct, store);
 
@@ -50,18 +50,18 @@ public static class GmailConnector
         return profile.EmailAddress;
     }
 
-    /// <summary>Non-interactive (service): uses the stored token, refreshing it as needed.</summary>
-    public static async Task<GmailService> ConnectAsync(CancellationToken ct)
+    /// <summary>Non-interactive (service): uses the token stored in <paramref name="tokenDir"/>, refreshing it as needed.</summary>
+    public static async Task<GmailService> ConnectAsync(string tokenDir, CancellationToken ct)
     {
         var flow = new GoogleAuthorizationCodeFlow(new GoogleAuthorizationCodeFlow.Initializer
         {
             ClientSecrets = LoadSecrets(),
             Scopes = Scopes,
-            DataStore = new DpapiDataStore(AppPaths.TokenDir),
+            DataStore = new DpapiDataStore(tokenDir),
         });
         var token = await flow.LoadTokenAsync(UserKey, ct);
         if (token?.RefreshToken is null)
-            throw new NotAuthorizedException("Gmail is not authorized yet. Run:  Gplus authorize <path-to-client_secret.json>");
+            throw new NotAuthorizedException("Gmail is not authorized yet. Run:  Gplus authorize");
         return Create(new UserCredential(flow, UserKey, token));
     }
 

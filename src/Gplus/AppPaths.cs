@@ -13,14 +13,13 @@ public static class AppPaths
         ? d
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Gplus");
 
-    public static string TokenDir => Path.Combine(DataDir, "token");
     public static string ClientSecret => Path.Combine(DataDir, "client_secret.json");
     public static string Rules => Path.Combine(DataDir, "rules.json");
     public static string Learned => Path.Combine(DataDir, "learned.json");
     public static string Words => Path.Combine(DataDir, "words.json");
     public static string UserSettings => Path.Combine(DataDir, "appsettings.json");
-    public static string Seen => Path.Combine(DataDir, "seen.json");
-    public static string Correspondents => Path.Combine(DataDir, "correspondents.json");
+    /// <summary>Added Gmail accounts, one folder each (see <see cref="GmailAccount"/>).</summary>
+    public static string AccountsDir => Path.Combine(DataDir, "accounts");
     public static string LogDir => Path.Combine(DataDir, "logs");
 
     /// <summary>

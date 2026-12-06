@@ -6,7 +6,8 @@ namespace Gplus.State;
 /// <summary>
 /// Senders learned from the Gplus-Train and Gplus-NotJunk labels, kept in learned.json apart from
 /// the hand-written rules.json (so rewriting it never loses your comments or edits). Merged into
-/// the rule set's BlockSenders / AllowSenders at load. Delete an entry to undo it.
+/// the rule set at load: blocks become scored LearnedBlockSenders (not the absolute BlockSenders),
+/// allows join AllowSenders. Delete an entry to undo it.
 /// </summary>
 public sealed class LearnedRules
 {
@@ -57,7 +58,7 @@ public sealed class LearnedRules
 
     public void MergeInto(RuleSet rules)
     {
-        rules.BlockSenders.AddRange(Block.Select(e => e.Sender).Where(s => s.Length > 0));
+        rules.LearnedBlockSenders.AddRange(Block.Select(e => e.Sender).Where(s => s.Length > 0));
         rules.AllowSenders.AddRange(Allow.Select(e => e.Sender).Where(s => s.Length > 0));
     }
 

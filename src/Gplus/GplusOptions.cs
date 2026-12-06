@@ -50,6 +50,10 @@ public sealed class GplusOptions
     /// <summary>Stop gathering automatic examples for a side once it has this many.</summary>
     public int WordFilterMaxPerSide { get; set; } = 5000;
 
+    /// <summary>Most automatic examples one sender (registrable domain) may contribute to each side, so
+    /// a folder full of one store's order mail can't define what "good mail" looks like. 0 = no cap.</summary>
+    public int WordFilterMaxPerSender { get; set; } = 25;
+
     /// <summary>Removed mail counts as confirmed junk once it has sat this many days without being rescued.</summary>
     public int WordFilterConfirmDays { get; set; } = 2;
 

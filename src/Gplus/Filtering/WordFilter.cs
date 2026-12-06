@@ -17,15 +17,27 @@ public sealed partial class WordFilter
 {
     private sealed class Data
     {
+        /// <summary>Format version. Older files are discarded on load (see <see cref="CurrentVersion"/>).</summary>
+        public int Version { get; set; }
         public int Spam { get; set; }
         public int Ham { get; set; }
         /// <summary>token → [junk count, good count].</summary>
         public Dictionary<string, int[]> Tokens { get; set; } = new(StringComparer.Ordinal);
-        /// <summary>message id → "s" or "h", so nothing is counted twice and a retrain can undo.</summary>
+        /// <summary>message id → "s" or "h" (learned), or "x" (skipped: its sender already has enough
+        /// examples), so nothing is counted twice, a retrain can undo, and skipped mail isn't refetched.</summary>
         public Dictionary<string, string> Trained { get; set; } = new(StringComparer.Ordinal);
         /// <summary>Removed only because of this filter: never harvested as junk (no feedback loop).</summary>
         public List<string> NoHarvest { get; set; } = [];
+        /// <summary>sender's registrable domain → [junk examples, good examples].</summary>
+        public Dictionary<string, int[]> Senders { get; set; } = new(StringComparer.Ordinal);
     }
+
+    /// <summary>
+    /// 2: per-sender example caps. Version-1 files learned "good mail" almost entirely from one
+    /// sender (thousands of filed order e-mails), which made ordinary account mail look like junk,
+    /// so they are discarded and the filter relearns.
+    /// </summary>
+    public const int CurrentVersion = 2;
 
     private const double UnknownStrength = 0.45, UnknownProb = 0.5, MinDistance = 0.1;
     private const int MaxClues = 150, MaxTokensPerMessage = 2000, BodyChars = 8000, PruneAbove = 300_000, NoHarvestCap = 5000;
@@ -41,8 +53,29 @@ public sealed partial class WordFilter
 
     public bool IsReady(int minSpam, int minHam) => _d.Spam >= minSpam && _d.Ham >= minHam;
 
-    /// <summary>"s", "h" or null.</summary>
+    /// <summary>True when <see cref="Load"/> discarded an older-format file, until <see cref="ResetNoted"/>.</summary>
+    public bool WasReset { get; private set; }
+
+    public void ResetNoted() => WasReset = false;
+
+    /// <summary>"s", "h", "x" (skipped) or null.</summary>
     public string? TrainedAs(string id) => _d.Trained.GetValueOrDefault(id);
+
+    /// <summary>Whether this sender may contribute another automatic example to that side.</summary>
+    public bool HasRoomFor(MailItem m, bool spam, int maxPerSender) =>
+        maxPerSender <= 0 || SenderCount(m, spam) < maxPerSender;
+
+    public int SenderCount(MailItem m, bool spam) =>
+        _d.Senders.TryGetValue(SenderKey(m), out var c) ? c[spam ? 0 : 1] : 0;
+
+    /// <summary>Remembers a message not learned (its sender had enough examples) so it isn't fetched again.</summary>
+    public void MarkSkipped(string id)
+    {
+        if (id.Length > 0 && !_d.Trained.ContainsKey(id)) _d.Trained[id] = "x";
+    }
+
+    private static string SenderKey(MailItem m) =>
+        m.FromDomain.Length > 0 ? JunkClassifier.RootOf(m.FromDomain) : "(none)";
 
     public bool IsNoHarvest(string id) => _noHarvest.Contains(id);
 
@@ -69,6 +102,13 @@ public sealed partial class WordFilter
                 f._d = JsonSerializer.Deserialize<Data>(File.ReadAllText(path), JsonOpts) ?? new Data();
         }
         catch (JsonException) { f._d = new Data(); }
+        if (f._d.Version < CurrentVersion)
+        {
+            f.WasReset = f._d.Spam + f._d.Ham > 0;
+            f._d = new Data();
+        }
+        f._d.Version = CurrentVersion;
+        f._d.Senders = new Dictionary<string, int[]>(f._d.Senders.Where(kv => kv.Value is { Length: 2 }), StringComparer.Ordinal);
         f._d.Tokens = new Dictionary<string, int[]>(f._d.Tokens.Where(kv => kv.Value is { Length: 2 }), StringComparer.Ordinal);
         f._noHarvest = new HashSet<string>(f._d.NoHarvest, StringComparer.Ordinal);
         return f;
@@ -79,6 +119,7 @@ public sealed partial class WordFilter
         if (_d.Tokens.Count > PruneAbove)
             foreach (var k in _d.Tokens.Where(kv => kv.Value[0] + kv.Value[1] <= 1).Select(kv => kv.Key).ToList())
                 _d.Tokens.Remove(k);
+        _d.Version = CurrentVersion;
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(_d, JsonOpts));
         File.Move(tmp, path, overwrite: true);
@@ -94,16 +135,18 @@ public sealed partial class WordFilter
         var had = TrainedAs(m.Id);
         if (had == want) return false;
         var tokens = Tokenize(m).ToList();
-        if (had is not null) Count(tokens, had == "s", -1);
-        Count(tokens, spam, +1);
+        if (had is "s" or "h") Count(tokens, SenderKey(m), had == "s", -1);
+        Count(tokens, SenderKey(m), spam, +1);
         if (m.Id.Length > 0) _d.Trained[m.Id] = want;
         return true;
     }
 
-    private void Count(List<string> tokens, bool spam, int delta)
+    private void Count(List<string> tokens, string sender, bool spam, int delta)
     {
         int i = spam ? 0 : 1;
         if (spam) _d.Spam = Math.Max(0, _d.Spam + delta); else _d.Ham = Math.Max(0, _d.Ham + delta);
+        if (!_d.Senders.TryGetValue(sender, out var sc)) _d.Senders[sender] = sc = new int[2];
+        sc[i] = Math.Max(0, sc[i] + delta);
         foreach (var t in tokens)
         {
             if (!_d.Tokens.TryGetValue(t, out var c))

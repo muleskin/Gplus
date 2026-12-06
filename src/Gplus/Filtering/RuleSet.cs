@@ -16,6 +16,19 @@ public sealed class RuleSet
     /// <summary>Always removed (unless also allowed). Same syntax as AllowSenders.</summary>
     public List<string> BlockSenders { get; set; } = [];
 
+    /// <summary>
+    /// Senders learned from the Gplus-Train label (learned.json). Unlike <see cref="BlockSenders"/>
+    /// these add <see cref="SignalWeights.LearnedBlock"/> points instead of deciding outright, so a
+    /// receipt from a brand whose promotions you trained away still survives.
+    /// </summary>
+    [JsonIgnore] public List<string> LearnedBlockSenders { get; } = [];
+
+    /// <summary>
+    /// Learned-word points that say "junk" only count once the rules alone already score at least
+    /// this much, so the word filter can tip a doubtful message over but never remove one by itself.
+    /// </summary>
+    public int WordsNeedRuleScore { get; set; } = 3;
+
     public SignalWeights Signals { get; set; } = new();
 
     /// <summary>Display-name brand → the domains that brand really sends from. A message whose
@@ -112,6 +125,8 @@ public sealed class SignalWeights
     public int ManyLinks { get; set; } = 1;
     /// <summary>A body that's mostly an image with almost no text.</summary>
     public int ImageOnly { get; set; } = 1;
+    /// <summary>Sender matches a block learned from Gplus-Train (receipt protection can still outweigh it).</summary>
+    public int LearnedBlock { get; set; } = 8;
     /// <summary>Word filter is 99%+ sure it's junk.</summary>
     public int WordsSpam { get; set; } = 5;
     /// <summary>Word filter says 90–99% junk.</summary>

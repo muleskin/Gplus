@@ -17,12 +17,18 @@
     // "mom@example.com"
   ],
 
-  // Always removed (unless also allow-listed).
+  // Always removed (unless also allow-listed). Senders blocked by putting mail in Gplus-Train are
+  // kept separately in learned.json and score "LearnedBlock" points instead, so a receipt from the
+  // same company can still be saved by the Transactional patterns below.
   "BlockSenders": [
     "temu.com",
     "shein.com",
     "temuemail.com"
   ],
+
+  // The word filter's "junk" points only count when the rules alone already score at least this
+  // much, so it can tip a doubtful message over the threshold but never remove one by itself.
+  "WordsNeedRuleScore": 3,
 
   "Signals": {
     "ListUnsubscribe": 3,
@@ -43,8 +49,11 @@
     "ShoutySubject": 1,
     "ManyLinks": 1,
     "ImageOnly": 1,
+    // Sender matches a block learned from Gplus-Train.
+    "LearnedBlock": 8,
     // The learned word-and-phrase filter (see README): points when it's 99%+ sure of junk,
-    // 90-99% sure, or 10% or less (protective). It switches on once it has enough examples.
+    // 90-99% sure, or 10% or less (protective). It switches on once it has enough examples,
+    // its junk points need WordsNeedRuleScore, and it never counts against transactional mail.
     "WordsSpam": 5,
     "WordsLikelySpam": 3,
     "WordsHam": -3
@@ -399,7 +408,7 @@
         "\\b(package|parcel|shipment) (could not be|couldn'?t be|was not|is on) (delivered|hold)\\b",
         "\\bdelivery (attempt )?failed\\b|\\bunpaid (toll|customs fee|shipping fee)\\b",
         "\\bdear (customer|user|member|beneficiary|friend|sir|madam|account holder)\\b",
-        "\\b(final|urgent|last|second|important) (notice|warning|attempt)\\b",
+        "\\b(final|urgent|last|second) (notice|warning|attempt)\\b",
         "\\b(immediate|urgent) (action|response|attention) (required|needed)\\b",
         "\\bkindly\\b.{0,30}\\b(click|reply|send|confirm|verify)\\b",
         "\\b(your )?password (expires|will expire) (today|soon|in \\d+)\\b"
@@ -441,12 +450,12 @@
       "\\border (#|no\\.?|number|confirm|confirmation|received|shipped|delivered|update|status)",
       "\\b(has|have) (shipped|been shipped|been delivered)\\b|\\bout for delivery\\b|\\bwas delivered\\b",
       "\\b(package|parcel|order|item|shipment)s? (was |were |has been |have been )?(delivered|arriving|arrived)\\b",
-      "\\binsufficient funds\\b|\\b(low|available) balance\\b|\\boverdraft\\b",
+      "\\binsufficient funds\\b|\\b(low|available) (account )?balance\\b|\\bbalance is (low|below)\\b|\\boverdraft\\b",
       "\\b(new )?sign-?in (attempt|alert|from|detected)\\b|\\bnew (device|login)\\b",
       "\\b(2-step|two-factor|2fa|multi-factor)\\b",
       "\\b(security|account|fraud) alert\\b",
       "\\bpayment (received|due|scheduled|posted|confirmation|reminder|failed|declined)\\b",
-      "\\b(bill|statement|e-?statement|document|tax form|1099|w-2) (is )?(ready|available|posted)\\b",
+      "\\b(bills?|statements?|e-?statements?|documents?|tax forms?|1099|w-2) (is |are )?(now )?(ready|available|posted)\\b",
       "\\b(tax (form|document|return))\\b|\\b(1099|w-?2)\\b",
       "\\bappointment (reminder|confirm|confirmation|scheduled|request)\\b",
       "\\b(direct )?deposit (received|posted|made)\\b",
@@ -456,7 +465,33 @@
       "\\breceipt\\b|\\bpurchase confirmation\\b|\\bthank you for your (payment|purchase|order)\\b",
       "\\byou (paid|sent|received) .{0,40}\\$\\d",
       "\\b(quote|quotation|estimate) (for .{1,40} )?is ready\\b",
-      "\\b(service|dispatch|work order|repair) (update|report|scheduled|confirmation)\\b|\\bdispatch #?\\d+"
+      "\\b(service|dispatch|work order|repair) (update|report|scheduled|confirmation)\\b|\\bdispatch #?\\d+",
+      "\\b(reservation|booking|order|purchase|appointment|payment|trip|ride|rental)s? (is |has been |was )?(confirmed|complete|completed|received|scheduled|placed|accepted)\\b",
+      "\\b(reservation|booking) (confirmation|#|number)|\\bbooking #?[a-z]*\\d",
+      "\\byour (\\w+ ){0,2}(trip|ride|stay|rental) (with|on|to|from)\\b",
+      "\\bis your (\\w+ ){0,2}(code|passcode|pin|otp)\\b|\\bconfirm it'?s you\\b",
+      "\\b(paid you|sent you|requested) \\$\\d|\\b(commented on|liked) (a|your) (payment|transaction)\\b",
+      "\\b(personal access token|access token|api key|ssh key|deploy key|security key|passkey)\\b",
+      "\\bbalance (is )?due\\b|\\bpast due\\b",
+      "\\b(registration|license|licence|passport|permit) (expires|is expiring|renewal|is due)\\b",
+      "\\b(data|export|download|archive) is ready\\b|\\bready to download\\b",
+      "\\border\\s+#?\\d{5,}|\\bpayment (for|status of) (your|the)\\b",
+      "\\[#?[a-z]{0,6}-?\\d{4,}\\]",
+      "(?<!\\boff )\\byour (?!(?:next|first|new)\\b)(?:[\\w'&.-]+ ){0,3}?(order|receipt|invoice|statement|bill|payment|appointment|reservation|booking|itinerary|prescription|rx|refund|return|claim|policy|e-?ticket|tickets|package|shipment|gift card|records?)\\b",
+      "\\b(order|order details|invoice|receipt|confirmation|itinerary|reference|ref|shipment|tracking|claim|estimate|booking|reservation|ticket|case)( details)?( for| no\\.?| number)?\\s*[:#]?\\s*\\(?[a-z]{0,4}-?\\d{4,}",
+      "\\bconfirmation\\b",
+      "\\b(has|have) (replied|responded)\\b|\\breplied to your (message|inquiry|request|question)\\b|\\bnew message from\\b",
+      "\\b(order|package|parcel|item|kit|shipment|delivery)s? (is |are |has |have )?(on (its|the) way|arrived|arrives|is in|in transit)\\b|\\bready for pick ?up\\b|\\byou ?r? order has arrived\\b",
+      "\\bshipping (information|info|update|confirmation|notification)\\b|\\bshipment notification\\b",
+      "\\b(bill|invoice)s? (pay|paid)\\b|\\bbill pay\\b|\\bpaid: invoice\\b|\\bready to view\\b",
+      "\\b(medical|vet|veterinary|health|dental) records?\\b|\\b(lab|test) results?\\b|\\bclaim (notification|status|received|processed)\\b",
+      "\\b(certificate|domain|ssl)( \\w+)? (expir\\w*|renewal)\\b|\\bexpiration notice\\b",
+      "\\b(order|purchase|reservation|booking|appointment|subscription)s? (has been |have been |was |were )?(cancell?ed|cancellation|refunded|updated|changed|modified|renewed|renewal)\\b",
+      "\\brenew(al of)? your (\\w+ ){0,2}(registration|license|licence|passport|permit)\\b",
+      "\\b(e-?gift card|gift card)s? (has been |have been |was |were )?(sent|delivered|received)\\b|\\bsent you an? (e-?)?gift\\b",
+      "\\bthank you for (registering|signing up)\\b|\\bthanks for (shopping|your order)\\b",
+      "\\bappointments? (for|reminder|confirm\\w*|scheduled|request)\\b",
+      "\\b(estimate|quote|quotation|invoice|receipt|statement) from\\b"
     ]
   }
 }

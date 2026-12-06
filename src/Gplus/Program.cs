@@ -18,6 +18,8 @@ try
     {
         "run" => RunHost(),
         "authorize" or "auth" => await Authorize(rest),
+        "accounts" => await Accounts(),
+        "remove-account" => RemoveAccount(rest),
         "scan" => await Scan(rest),
         "test" => Test(rest),
         "words" => Words(rest),
@@ -61,8 +63,7 @@ static HostApplicationBuilder CreateBuilder(bool console)
     });
     builder.Configuration.AddJsonFile(AppPaths.UserSettings, optional: true, reloadOnChange: true);
     builder.Services.Configure<GplusOptions>(builder.Configuration.GetSection("Gplus"));
-    builder.Services.AddSingleton<Sweeper>();
-    builder.Services.AddSingleton<AuthAlert>();
+    builder.Services.AddSingleton<SweeperFactory>();
 
     builder.Logging.AddProvider(new FileLoggerProvider(AppPaths.LogDir));
     if (console)
@@ -86,7 +87,9 @@ static int RunHost()
 
 static async Task<int> Authorize(string[] a)
 {
-    var secret = a.FirstOrDefault();
+    bool add = a.Contains("--add");
+    var accountArg = Arg(a, "--account");
+    var secret = a.FirstOrDefault(x => !x.StartsWith("--", StringComparison.Ordinal) && x != accountArg);
     if (secret is null && !File.Exists(AppPaths.ClientSecret))
     {
         Console.Error.WriteLine("Usage: Gplus authorize <path-to-client_secret.json>   (see README for how to get it)");
@@ -95,11 +98,88 @@ static async Task<int> Authorize(string[] a)
     if (!ServiceInstaller.IsAdmin())
         Console.WriteLine("Tip: run this from an elevated prompt so the saved login lands in a folder only admins and the service can read.");
 
-    Console.WriteLine("Opening your browser for Google sign-in...");
-    var email = await GmailConnector.AuthorizeInteractiveAsync(secret, CancellationToken.None);
-    Console.WriteLine($"Authorized: {email}");
-    Console.WriteLine($"Login saved (encrypted) under {AppPaths.TokenDir}");
-    Console.WriteLine("Next: 'Gplus scan' to preview what would be removed, then 'Gplus install'.");
+    if (!add && accountArg is null)
+    {
+        Console.WriteLine("Opening your browser for Google sign-in (main account)...");
+        var email = await GmailConnector.AuthorizeInteractiveAsync(secret, GmailAccount.Primary.TokenDir, CancellationToken.None);
+        Console.WriteLine($"Authorized: {email}");
+        Console.WriteLine($"Login saved (encrypted) under {GmailAccount.Primary.TokenDir}");
+        Console.WriteLine("Next: 'Gplus scan' to preview what would be removed, then 'Gplus install'.");
+        return 0;
+    }
+
+    // An added account: sign in to a holding folder first, then file the login under the address
+    // Google reports, so the folder name can never disagree with the mailbox it opens.
+    AppPaths.EnsureDataDir();
+    var pending = Path.Combine(AppPaths.AccountsDir, ".pending");
+    Console.WriteLine(accountArg is null
+        ? "Opening your browser — sign in to the Gmail account you want to ADD..."
+        : $"Opening your browser — sign in to {accountArg}...");
+    string added;
+    try
+    {
+        added = (await GmailConnector.AuthorizeInteractiveAsync(secret, pending, CancellationToken.None)).ToLowerInvariant();
+        if (accountArg is not null && !added.Equals(accountArg.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"You signed in as {added}, not {accountArg}. Nothing was changed.");
+            return 1;
+        }
+        if (await PrimaryAddressAsync() is { } primary && primary.Equals(added, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"{added} is already the main account. To sign it in again, run:  Gplus authorize");
+            return 1;
+        }
+
+        var account = GmailAccount.Added(added);
+        Directory.CreateDirectory(account.Folder);
+        if (Directory.Exists(account.TokenDir)) Directory.Delete(account.TokenDir, recursive: true);
+        Directory.Move(pending, account.TokenDir);
+        Console.WriteLine($"Authorized: {added}");
+        Console.WriteLine($"Login saved (encrypted) under {account.TokenDir}");
+        Console.WriteLine("The running service starts sweeping it within a minute (no restart needed).");
+        Console.WriteLine($"Preview it now with:  Gplus scan --account {added}");
+        return 0;
+    }
+    finally
+    {
+        if (Directory.Exists(pending)) Directory.Delete(pending, recursive: true);
+    }
+}
+
+/// <summary>The main account's address, or null if its login is missing or not working.</summary>
+static async Task<string?> PrimaryAddressAsync()
+{
+    try
+    {
+        using var gmail = await GmailConnector.ConnectAsync(GmailAccount.Primary.TokenDir, CancellationToken.None);
+        return (await gmail.Users.GetProfile("me").ExecuteAsync()).EmailAddress;
+    }
+    catch (Exception) { return null; }
+}
+
+static async Task<int> Accounts()
+{
+    var primary = await PrimaryAddressAsync();
+    Console.WriteLine($"  main     {primary ?? "(login missing or not working — run: Gplus authorize)"}");
+    foreach (var account in GmailAccount.All().Where(x => !x.IsPrimary))
+        Console.WriteLine($"  added    {account.Name}");
+    Console.WriteLine();
+    Console.WriteLine("Add one with 'Gplus authorize --add'; remove one with 'Gplus remove-account <address>'.");
+    return 0;
+}
+
+static int RemoveAccount(string[] a)
+{
+    var name = a.FirstOrDefault();
+    var account = name is null ? null : GmailAccount.All().FirstOrDefault(x => !x.IsPrimary && x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+    if (account is null)
+    {
+        Console.Error.WriteLine("Usage: Gplus remove-account <address>   (an account added with 'authorize --add'; see 'Gplus accounts')");
+        return 1;
+    }
+    Directory.Delete(account.Folder, recursive: true);
+    Console.WriteLine($"Removed {account.Name}: its saved login and Gplus state are deleted. Nothing in the mailbox was changed.");
+    Console.WriteLine("The running service stops sweeping it within a minute.");
     return 0;
 }
 
@@ -111,7 +191,14 @@ static async Task<int> Scan(string[] a)
     var query = Arg(a, "--query");
 
     using var host = CreateBuilder(console: true).Build();
-    var sweeper = host.Services.GetRequiredService<Sweeper>();
+    var name = Arg(a, "--account");
+    var account = GmailAccount.Find(name);
+    if (account is null)
+    {
+        Console.Error.WriteLine($"No account {name}. See 'Gplus accounts'.");
+        return 1;
+    }
+    using var sweeper = host.Services.GetRequiredService<SweeperFactory>().Create(account);
     sweeper.Judged += (item, v, action) =>
     {
         if (junkOnly && !v.IsJunk) return;
@@ -203,7 +290,8 @@ static int Words(string[] a)
 static int TestAlert()
 {
     var shown = AuthAlert.Show("TEST — this is what the alert looks like.\n\n" +
-        AuthAlert.Message("Google rejected the saved login (revoked or expired).", DateTime.Now));
+        AuthAlert.Message("Google rejected the saved login (revoked or expired).", DateTime.Now,
+            "you@gmail.com", GmailAccount.Primary.AuthorizeCommand));
     Console.WriteLine(shown ? "Alert shown on the desktop." : "No one is signed in at the console, so nothing was shown.");
     return shown ? 0 : 1;
 }
@@ -214,7 +302,11 @@ static int Help(int rc = 0)
         Gplus — removes junk from unread Gmail. Runs as a Windows service.
 
           Gplus authorize <client_secret.json>   One-time Google sign-in (opens a browser)
-          Gplus scan [--apply] [--max N] [--query "..."] [--junk-only] [--why]
+          Gplus authorize --add                  Add another Gmail account; the service sweeps all of them
+          Gplus authorize --account <address>    Sign an added account in again
+          Gplus accounts                         List the accounts being swept
+          Gplus remove-account <address>         Stop sweeping an added account
+          Gplus scan [--account <address>] [--apply] [--max N] [--query "..."] [--junk-only] [--why]
                                                  Preview (or with --apply, act on) unread inbox mail now
           Gplus test <messages.json> [rules.json] Classify sample messages offline, for tuning rules
           Gplus words [--top N]                  Show what the word filter has learned
